@@ -11,30 +11,51 @@ import (
 
 func TestInspectMultispectralCaptureGroups(t *testing.T) {
 	root := t.TempDir()
-	put := func(dir, file string) {
+	put := func(dir, file, label string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, dir, file), nil, 0600); err != nil {
+		var data []byte
+		if strings.EqualFold(filepath.Ext(file), ".tiff") || strings.EqualFold(filepath.Ext(file), ".tif") {
+			data = exampleSpectralTIFF(label)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, file), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, directory := range []string{"flight a", "flight b", "incomplete", "ambiguous"} {
+	labels := map[string]string{"G": "Green", "R": "Red", "RE": "Red Edge", "NIR": "NIR"}
+	for _, directory := range []string{"flight a", "flight b", "incomplete", "ambiguous", "bad-label", "no-xmp", "inconsistent"} {
 		for _, band := range multispectralBands {
 			if directory != "incomplete" || band != "RE" {
-				put(directory, "CAP_MS_"+band+".TIFF")
+				label := labels[band]
+				if band == "G" {
+					switch directory {
+					case "bad-label":
+						label = "Red"
+					case "no-xmp":
+						label = ""
+					case "inconsistent":
+						label = "G"
+					}
+				}
+				put(directory, "CAP_MS_"+band+".TIFF", label)
 			}
 		}
 	}
-	put("ambiguous", "CAP_MS_G.tif")
-	put("flight b", "CAP.jpg")
+	put("ambiguous", "CAP_MS_G.tif", "Green")
+	put("flight b", "CAP.jpg", "")
 	got, err := inspectWorkflowPhotos(context.Background(), "multispectral", root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.CaptureCount != 2 || got.PhotoCount != 8 || got.SkippedCount != 2 || got.IgnoredFiles != 1 || got.RenamedFiles != 8 {
+	if got.CaptureCount != 2 || got.PhotoCount != 8 || got.SkippedCount != 5 || got.IgnoredFiles != 1 || got.RenamedFiles != 8 {
 		t.Fatalf("unexpected capture inventory: %+v", got)
+	}
+	for _, warning := range []string{"expected G", "missing embedded TIFF XMP", `other captures use "Green"`} {
+		if !strings.Contains(strings.Join(got.Warnings, "\n"), warning) {
+			t.Errorf("missing warning %q in %v", warning, got.Warnings)
+		}
 	}
 	for i := 0; i < len(got.images); i += 4 {
 		prefix := strings.TrimSuffix(got.images[i].Name, "_MS_G.tif")

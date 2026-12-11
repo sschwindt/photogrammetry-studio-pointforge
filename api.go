@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -17,9 +18,8 @@ import (
 	"time"
 )
 
-func (a *application) routes(host string, ui http.Handler, stop func()) http.Handler {
+func (a *application) routes(host, token string, ui http.Handler, stop func()) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /", ui)
 	mux.HandleFunc("GET /api/status", a.handleStatus)
 	mux.HandleFunc("POST /api/status", a.handleStatus)
 	mux.HandleFunc("POST /api/quit", func(w http.ResponseWriter, _ *http.Request) {
@@ -49,19 +49,28 @@ func (a *application) routes(host string, ui http.Handler, stop func()) http.Han
 		}
 	}))
 	mux.HandleFunc("POST /api/jobs/{id}/open", a.withJob(a.handleOpen))
-	mux.HandleFunc("GET /api/jobs/{id}/artifacts/{index}", a.withJob(a.handleArtifact))
-	mux.HandleFunc("GET /api/jobs/{id}/preview", a.withJob(a.handlePreview))
-	mux.HandleFunc("POST /api/jobs/{id}/measure", a.withJob(a.handleMeasure))
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-		w.Header().Set("Cache-Control", "no-store")
-		origin := r.Header.Get("Origin")
-		if r.Host != host || (origin != "" && origin != "http://"+host) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	mux.HandleFunc("GET /api/jobs/{id}/artifacts/{index}", a.withPublishedArtifacts(a.handleArtifact))
+	mux.HandleFunc("GET /api/jobs/{id}/preview", a.withPublishedArtifacts(a.handlePreview))
+	mux.HandleFunc("POST /api/jobs/{id}/measure", a.withPublishedArtifacts(a.handleMeasure))
+	public := http.NewServeMux()
+	public.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		ui.ServeHTTP(w, r)
+	}))
+	authorization := []byte("Bearer " + token)
+	public.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 			writeError(w, http.StatusForbidden, errors.New("use the local Pointforge address"))
+			return
+		}
+		credentials := r.Header.Values("Authorization")
+		if len(credentials) != 1 || subtle.ConstantTimeCompare([]byte(credentials[0]), authorization) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="Pointforge"`)
+			writeError(w, http.StatusUnauthorized, errors.New("Open Pointforge from the app or use the launch link printed in its terminal."))
 			return
 		}
 		if r.Method == http.MethodPost && r.Header.Get("X-Pointforge") != "1" {
@@ -69,6 +78,20 @@ func (a *application) routes(host string, ui http.Handler, stop func()) http.Han
 			return
 		}
 		mux.ServeHTTP(w, r)
+	}))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Cache-Control", "no-store")
+		origins := r.Header.Values("Origin")
+		if r.Host != host || len(origins) > 1 || (len(origins) == 1 && origins[0] != "http://"+host) {
+			writeError(w, http.StatusForbidden, errors.New("use the local Pointforge address"))
+			return
+		}
+		public.ServeHTTP(w, r)
 	})
 }
 
@@ -112,6 +135,18 @@ func (a *application) withJob(handler func(http.ResponseWriter, *http.Request, j
 	}
 }
 
+func (a *application) withPublishedArtifacts(handler func(http.ResponseWriter, *http.Request, job)) http.HandlerFunc {
+	return a.withJob(func(w http.ResponseWriter, r *http.Request, snapshot job) {
+		current, release, err := a.acquirePublishedArtifacts(snapshot.ID)
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		defer release()
+		handler(w, r, current)
+	})
+}
+
 func (a *application) handleStatus(w http.ResponseWriter, r *http.Request) {
 	var engines map[string]string
 	if r.Method == http.MethodPost {
@@ -138,7 +173,8 @@ func (a *application) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"engines": engines, "workspace": a.workspace, "platform": runtime.GOOS,
-		"defaults": map[string]string{"odmImage": defaultODMImage},
+		"defaults":         map[string]string{"odmImage": defaultODMImage},
+		"registryWarnings": a.registryWarnings,
 	})
 }
 
@@ -276,9 +312,14 @@ func (a *application) handleOpen(w http.ResponseWriter, r *http.Request, j job) 
 		return
 	}
 	path := j.Directory
-	var err error
 	if request.Artifact != nil {
-		path, err = artifactPath(j, *request.Artifact)
+		current, release, err := a.acquirePublishedArtifacts(j.ID)
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		defer release()
+		path, err = artifactPath(current, *request.Artifact)
 		if err != nil {
 			writeError(w, http.StatusNotFound, err)
 			return
@@ -356,7 +397,7 @@ func (a *application) handleMeasure(w http.ResponseWriter, r *http.Request, j jo
 	if !readJSON(w, r, &request) {
 		return
 	}
-	if j.Config.Workflow != "object" || j.Status == "running" || j.Status == "queued" || j.Status == "canceling" {
+	if j.Config.Workflow != "object" {
 		writeError(w, http.StatusConflict, errors.New("measurements need an idle close-range project"))
 		return
 	}

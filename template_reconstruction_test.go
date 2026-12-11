@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTemplateODMManifestPreservesRelativeNames(t *testing.T) {
@@ -126,4 +128,98 @@ func TestTemplateODMRequiresCRSWhenReferenceSupplied(t *testing.T) {
 	if _, err := odmArtifactsForInput(root, ReconstructionConfig{GCPFile: "control.txt"}, true); err == nil {
 		t.Fatal("missing CRS was silently accepted despite supplied ground control")
 	}
+}
+
+func TestTemplateODMRejectsChangedSourceBeforeRewritingReports(t *testing.T) {
+	for _, change := range []string{"replaced", "edited in place"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := exampleTemplatePhotoProject(t)
+			inventory, err := inspectWorkflowPhotos(ctx, "rgb", cfg.ImageDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := prepareTemplateODM(ctx, cfg, inventory.images, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := prepareTemplateODM(ctx, cfg, inventory.images, ""); err != nil {
+				t.Fatalf("unchanged photos should resume: %v", err)
+			}
+			for _, name := range []string{"image-inventory.json", "image-filenames.csv"} {
+				if err := os.WriteFile(filepath.Join(cfg.ProjectDir, name), []byte("previous report"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			original := filepath.Join(cfg.ImageDir, "b.jpg")
+			info, err := os.Stat(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := original
+			if change == "replaced" {
+				changed = filepath.Join(cfg.ImageDir, "replacement.tmp")
+			}
+			if err := os.WriteFile(changed, []byte("replacement!!!"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(changed, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if changed != original {
+				if err := os.Rename(changed, original); err != nil {
+					t.Fatal(err)
+				}
+			}
+			updated, err := os.Stat(original)
+			if err != nil || updated.Size() != info.Size() || !updated.ModTime().Equal(info.ModTime()) {
+				t.Fatalf("fixture must keep size and modification time: %+v, %v", updated, err)
+			}
+			artifacts, err := runTemplateWorkflow(ctx, job{Directory: cfg.ProjectDir, Config: jobConfig{
+				ReconstructionConfig: cfg, Template: &workflowOptions{Kind: "rgb", Input: "photos"},
+			}}, io.Discard)
+			if len(artifacts) != 0 || err == nil || !strings.Contains(err.Error(), "source photos changed") {
+				t.Fatalf("changed source photo should stop the retry before publishing reports: %v, %v", artifacts, err)
+			}
+			for _, name := range []string{"image-inventory.json", "image-filenames.csv"} {
+				body, err := os.ReadFile(filepath.Join(cfg.ProjectDir, name))
+				if err != nil || string(body) != "previous report" {
+					t.Fatalf("%s changed: %q, %v", name, body, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTemplateODMLegacyCacheRequiresNewJob(t *testing.T) {
+	ctx := context.Background()
+	cfg := exampleTemplatePhotoProject(t)
+	inventory, err := inspectWorkflowPhotos(ctx, "rgb", cfg.ImageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(cfg.ProjectDir, "odm"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeTemplateODMManifest(ctx, cfg.ProjectDir, inventory.images); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareTemplateODM(ctx, cfg, inventory.images, ""); err == nil || !strings.Contains(err.Error(), "predates photo verification") {
+		t.Fatalf("cannot associate today's source photos with a legacy ODM cache: %v", err)
+	}
+}
+
+func exampleTemplatePhotoProject(t *testing.T) ReconstructionConfig {
+	t.Helper()
+	root, project := t.TempDir(), t.TempDir()
+	modified := time.Date(2024, 6, 14, 8, 0, 0, 0, time.UTC)
+	for _, name := range []string{"a.jpg", "b.jpg", "c.jpg"} {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte("original photo"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, modified, modified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ReconstructionConfig{Workflow: "aerial", ImageDir: root, ProjectDir: project}
 }

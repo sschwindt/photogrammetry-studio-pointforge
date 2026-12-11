@@ -1,5 +1,29 @@
 export const byId = id => document.getElementById(id);
 
+const tokenStorageKey = 'pointforge.launchToken';
+const launchNotice = byId('launch-auth-notice');
+const launchViews = new Set(['reconstruct', 'templates', 'measure', 'jobs']);
+let launchToken = '';
+
+try { launchToken = sessionStorage.getItem(tokenStorageKey) || ''; } catch { /* Storage can be disabled. */ }
+
+function readLaunchFragment() {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (!fragment.has('pointforge-token')) return;
+  const token = fragment.get('pointforge-token');
+  const view = fragment.get('view');
+  history.replaceState(null, '', location.pathname + location.search + (launchViews.has(view) ? `#${view}` : ''));
+  if (/^[0-9a-f]{64}$/.test(token)) {
+    launchToken = token;
+    try { sessionStorage.setItem(tokenStorageKey, token); } catch { /* The grant still works in this page. */ }
+    launchNotice.hidden = true;
+  }
+}
+
+readLaunchFragment();
+window.addEventListener('hashchange', readLaunchFragment);
+launchNotice.hidden = Boolean(launchToken);
+
 export const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 
 export function pathField(id, name, label, type, placeholder, help = '') {
@@ -28,13 +52,18 @@ export function notice(element, message = '') {
 }
 
 export async function api(path, body) {
-  const init = body === undefined ? {} : {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json', 'X-Pointforge': '1'},
-    body: JSON.stringify(body),
-  };
+  const token = launchToken;
+  const headers = token ? {Authorization: `Bearer ${token}`} : {};
+  const init = {headers};
+  if (body !== undefined) {
+    init.method = 'POST';
+    headers['Content-Type'] = 'application/json';
+    headers['X-Pointforge'] = '1';
+    init.body = JSON.stringify(body);
+  }
   const response = await fetch(`/api/${path}`, init);
   if (!response.ok) {
+    if (response.status === 401 && token === launchToken) launchNotice.hidden = false;
     const text = await response.text();
     let message = text;
     try { message = JSON.parse(text).error || text; } catch { /* Plain-text error. */ }

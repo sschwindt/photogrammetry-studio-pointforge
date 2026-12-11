@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net"
@@ -13,18 +18,82 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const desktopIdentityPath = "/_pointforge/instance"
+const desktopTokenSize = 32
 
 type desktopInstance struct {
-	Host string `json:"host"`
-	ID   string `json:"id"`
+	Host  string `json:"host"`
+	Token string `json:"token"`
 }
 
-func reopenDesktopInstance(path string) error {
+func desktopSessionPaths(workspace string) (record, handoff string, err error) {
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(config, 0700); err != nil {
+		return "", "", err
+	}
+	dir := filepath.Join(config, "Pointforge.desktop-sessions")
+	if err := ensurePrivateSessionDir(dir); err != nil {
+		return "", "", err
+	}
+	key := sha256.Sum256([]byte(workspace))
+	return filepath.Join(dir, hex.EncodeToString(key[:])+".json"), filepath.Join(dir, hex.EncodeToString(key[:])+".html"), nil
+}
+
+func newDesktopInstance(host string) (desktopInstance, error) {
+	var token [desktopTokenSize]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return desktopInstance{}, err
+	}
+	return desktopInstance{Host: host, Token: hex.EncodeToString(token[:])}, nil
+}
+
+func (instance desktopInstance) launchURL() string {
+	return "http://" + instance.Host + "/#pointforge-token=" + instance.Token
+}
+
+func (instance desktopInstance) writeBrowserHandoff(path string) error {
+	url := html.EscapeString(instance.launchURL())
+	page := `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
+		`<meta http-equiv="refresh" content="0;url=` + url + `"><title>Open Pointforge</title>` +
+		`<p><a rel="noreferrer" href="` + url + `">Open Pointforge</a></p>`
+	file, err := os.CreateTemp(filepath.Dir(path), ".launch-*.html")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(page)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func (instance desktopInstance) proof(challenge string) string {
+	mac := hmac.New(sha256.New, []byte(instance.Token))
+	_, _ = mac.Write([]byte(challenge))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (instance desktopInstance) serveIdentity(w http.ResponseWriter, r *http.Request) {
+	challenge := r.URL.Query().Get("challenge")
+	decoded, err := hex.DecodeString(challenge)
+	if err != nil || len(decoded) != 12 {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprint(w, instance.proof(challenge))
+}
+
+func reopenDesktopInstance(path, handoff string) error {
 	const busy = "another Pointforge instance has this workspace open"
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -34,27 +103,43 @@ func reopenDesktopInstance(path string) error {
 	if err := json.Unmarshal(data, &instance); err != nil {
 		return fmt.Errorf("%s: %w", busy, err)
 	}
-	host, _, err := net.SplitHostPort(instance.Host)
-	if err != nil || host != "127.0.0.1" || len(instance.ID) != 24 {
+	if !instance.valid() {
 		return errors.New(busy)
 	}
-	url := "http://" + instance.Host
+	if err := instance.verify(); err != nil {
+		return fmt.Errorf("%s: %w", busy, err)
+	}
+	return openTarget(handoff)
+}
+
+func (instance desktopInstance) valid() bool {
+	host, port, err := net.SplitHostPort(instance.Host)
+	portNumber, portErr := strconv.ParseUint(port, 10, 16)
+	decoded, tokenErr := hex.DecodeString(instance.Token)
+	return err == nil && host == "127.0.0.1" && portErr == nil && portNumber > 0 && tokenErr == nil && len(decoded) == desktopTokenSize
+}
+
+func (instance desktopInstance) verify() error {
+	challenge, err := randomID()
+	if err != nil {
+		return err
+	}
 	transport := &http.Transport{}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport, Timeout: time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	response, err := client.Get(url + desktopIdentityPath)
+	response, err := client.Get("http://" + instance.Host + desktopIdentityPath + "?challenge=" + challenge)
 	if err != nil {
-		return fmt.Errorf("%s: could not reach its local server", busy)
+		return errors.New("could not reach its local server")
 	}
 	defer response.Body.Close()
-	token, err := io.ReadAll(io.LimitReader(response.Body, int64(len(instance.ID)+1)))
-	if err != nil || response.StatusCode != http.StatusOK || string(token) != instance.ID {
-		return fmt.Errorf("%s: could not verify its local server", busy)
+	proof, err := io.ReadAll(io.LimitReader(response.Body, sha256.Size*2+1))
+	if err != nil || response.StatusCode != http.StatusOK || !hmac.Equal(proof, []byte(instance.proof(challenge))) {
+		return errors.New("could not verify its local server")
 	}
-	return openTarget(url + "/")
+	return nil
 }
 
 func showDesktopStartupError(err error) {

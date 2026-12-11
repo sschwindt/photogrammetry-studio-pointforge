@@ -55,7 +55,7 @@ type member struct {
 
 func main() {
 	out := flag.String("out", "bin", "output directory")
-	version := flag.String("version", "0.4.0", "version in major.minor.patch format")
+	version := flag.String("version", "0.4.1", "version in major.minor.patch format")
 	flag.Parse()
 	if err := release(*out, *version); err != nil {
 		log.Fatal(err)

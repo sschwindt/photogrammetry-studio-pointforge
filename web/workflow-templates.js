@@ -21,7 +21,7 @@ const templates = {
     icon: 'layers',
     scripts: ['importing_multispektral_sun_refl.py', 'multispektral_conf_and_txt_export.py'],
     sourceNotes: [
-      'Supply the original TIFFs ending in _MS_G, _MS_R, _MS_RE, and _MS_NIR. Each capture requires all four bands with the same prefix in the same folder.',
+      'Supply the original single-band TIFFs ending in _MS_G, _MS_R, _MS_RE, and _MS_NIR. The four files need the same capture prefix, the same folder, and matching embedded XMP band names.',
       'The source workflow normalizes band sensitivity, defaults to sun-sensor calibration, and leaves panel calibration off. This wizard uses the available ODM radiometric modes. Handle panel targets and panel CSV calibration in a separate processing step when required.',
       'Export an orthophoto to retain the separate raster bands at the selected calibration setting. The TXT file carries the available point attributes.',
     ],

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -30,12 +31,23 @@ func (r colmapRun) denseOpenMVS(cfg ReconstructionConfig, tools openMVSBinary, s
 	maskArgs := []string{}
 	if cfg.MaskDir != "" {
 		maskWorkspace := filepath.Join(root, "warped-masks")
-		if err := r.stage("openmvs-mask-undistortion", func() error {
-			names, err := r.undistortMasks(model, cfg.MaskDir, maskWorkspace, options)
-			if err != nil {
+		names, err := colmapMaskNames(r.Context, model)
+		if err != nil {
+			return artifacts, err
+		}
+		sidecars, err := openMVSMaskPaths(images, names)
+		if err != nil {
+			return artifacts, err
+		}
+		dependent := []string{"openmvs-import", "openmvs-dense", "openmvs-mesh", "openmvs-texture"}
+		if err := r.calibratedMaskStage("openmvs-verified-mask-undistortion", dependent, sidecars, func() error {
+			if err := removeOpenMVSDepthCache(root); err != nil {
 				return err
 			}
-			return prepareOpenMVSMasks(r.Context, filepath.Join(maskWorkspace, "images"), images, names)
+			if _, err := r.undistortMasks(model, cfg.MaskDir, maskWorkspace, options); err != nil {
+				return err
+			}
+			return writeOpenMVSMasks(r.Context, filepath.Join(maskWorkspace, "images"), sidecars)
 		}); err != nil {
 			return artifacts, err
 		}
@@ -62,7 +74,7 @@ func (r colmapRun) denseOpenMVS(cfg ReconstructionConfig, tools openMVSBinary, s
 	denseScene := filepath.Join(root, "dense.mvs")
 	cloud := filepath.Join(root, "dense.ply")
 	if err := r.openMVSOutputStage("openmvs-dense", []string{denseScene, cloud}, func() error {
-		return errors.Join(verifyOpenMVSFile(denseScene), verifyPLYElement(cloud, "vertex"))
+		return errors.Join(verifyOpenMVSFile(denseScene), verifyPLYOutput(r.Context, cloud, "vertex"))
 	}, func() error {
 		help, err := tools.help(r.Context, "DensifyPointCloud")
 		if err != nil {
@@ -94,7 +106,7 @@ func (r colmapRun) denseOpenMVS(cfg ReconstructionConfig, tools openMVSBinary, s
 	}
 	surface := filepath.Join(root, "surface.ply")
 	if err := r.openMVSOutputStage("openmvs-mesh", []string{surface}, func() error {
-		return verifyPLYElement(surface, "face")
+		return verifyPLYOutput(r.Context, surface, "face")
 	}, func() error {
 		help, err := tools.help(r.Context, "ReconstructMesh")
 		if err != nil {
@@ -150,31 +162,7 @@ func (r colmapRun) denseOpenMVS(cfg ReconstructionConfig, tools openMVSBinary, s
 
 func (r colmapRun) openMVSOutputStage(stage string, outputs []string, validate, run func() error) error {
 	stages := []string{"openmvs-import", "openmvs-dense", "openmvs-mesh", "openmvs-texture"}
-	if err := r.Err(); err != nil {
-		return err
-	}
-	marker := filepath.Join(r.root, "."+stage+".done")
-	if _, err := os.Stat(marker); err != nil || validate() != nil {
-		// If a checkpoint is incomplete, a later stage may refer to a
-		// different version of this stage's output.
-		for _, invalid := range stages[slices.Index(stages, stage):] {
-			path := filepath.Join(r.root, "."+invalid+".done")
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-	}
-	return r.stage(stage, func() error {
-		for _, path := range outputs {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-		if err := run(); err != nil {
-			return err
-		}
-		return validate()
-	})
+	return r.checkedStage(stage, stages[slices.Index(stages, stage)+1:], outputs, validate, run)
 }
 
 func openMVSResolution(quality string) string {
@@ -252,7 +240,7 @@ func openMVSTextureImages(path string) ([]string, error) {
 	return files, nil
 }
 
-func prepareOpenMVSMasks(ctx context.Context, warpedDir, imageDir string, maskNames []string) error {
+func openMVSMaskPaths(imageDir string, maskNames []string) ([]calibratedMask, error) {
 	// OpenMVS uses <photo-stem>.mask.png in the same directory as the
 	// calibrated photo. Keep camera groups separate, and detect conflicting
 	// extensions within one group before writing any masks.
@@ -265,39 +253,56 @@ func prepareOpenMVSMasks(ctx context.Context, warpedDir, imageDir string, maskNa
 	photos := make(map[string]bool, len(maskNames))
 	for _, name := range maskNames {
 		if !filepath.IsLocal(name) || !strings.HasSuffix(name, ".png") {
-			return fmt.Errorf("invalid warped foreground mask path %q", name)
+			return nil, fmt.Errorf("invalid warped foreground mask path %q", name)
 		}
 		photos[key(strings.TrimSuffix(name, ".png"))] = true
 	}
 	targets := make(map[string]bool, len(maskNames))
+	sidecars := make([]calibratedMask, 0, len(maskNames))
 	for _, name := range maskNames {
 		photo := strings.TrimSuffix(name, ".png")
 		target := strings.TrimSuffix(photo, filepath.Ext(photo)) + ".mask.png"
 		if targets[key(target)] || photos[key(target)] {
-			return fmt.Errorf("OpenMVS foreground masks conflict at %q; give photos distinct base names within each camera group", target)
+			return nil, fmt.Errorf("OpenMVS foreground masks conflict at %q; give photos distinct base names within each camera group", target)
 		}
 		targets[key(target)] = true
+		sidecars = append(sidecars, calibratedMask{name: name, photo: filepath.Join(imageDir, photo), path: filepath.Join(imageDir, target)})
 	}
-	for _, name := range maskNames {
+	return sidecars, nil
+}
+
+func writeOpenMVSMasks(ctx context.Context, warpedDir string, sidecars []calibratedMask) error {
+	for _, mask := range sidecars {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		photo := strings.TrimSuffix(name, ".png")
-		target := strings.TrimSuffix(photo, filepath.Ext(photo)) + ".mask.png"
-		if err := writeOpenMVSMask(ctx, filepath.Join(warpedDir, name), filepath.Join(imageDir, photo), filepath.Join(imageDir, target)); err != nil {
-			return fmt.Errorf("prepare OpenMVS mask for %q: %w", photo, err)
+		warped := filepath.Join(warpedDir, mask.name)
+		if err := writeOpenMVSMask(ctx, warped, mask.photo, mask.path); err != nil {
+			return fmt.Errorf("prepare OpenMVS mask for %q: %w", mask.name, err)
+		}
+	}
+	return nil
+}
+
+var openMVSDepthCacheFile = regexp.MustCompile(`^depth[0-9]+\.(?:dmap|geo\.dmap|adjusted(?:\.fast)?\.cmap)$`)
+
+func removeOpenMVSDepthCache(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && openMVSDepthCacheFile.MatchString(entry.Name()) {
+			if err := removeEngineFile(filepath.Join(root, entry.Name())); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func writeOpenMVSMask(ctx context.Context, maskPath, photoPath, target string) error {
-	photo, err := os.Open(photoPath)
-	if err != nil {
-		return err
-	}
-	dimensions, _, err := image.DecodeConfig(photo)
-	photo.Close()
+	dimensions, err := calibratedPhotoSize(photoPath)
 	if err != nil {
 		return err
 	}

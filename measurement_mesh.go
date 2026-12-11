@@ -148,24 +148,43 @@ func (mesh *measurementMesh) clip(ctx context.Context, plane meshPlane) error {
 	return nil
 }
 
-func (mesh *measurementMesh) filterComponents(ctx context.Context, keepLargest bool) (int, error) {
-	parents := make([]uint32, len(mesh.vertices))
+type meshParents []uint32
+
+func newMeshParents(size int) meshParents {
+	parents := make(meshParents, size)
 	for i := range parents {
 		parents[i] = uint32(i)
 	}
-	root := func(vertex uint32) uint32 {
-		for parents[vertex] != vertex {
-			parents[vertex] = parents[parents[vertex]]
-			vertex = parents[vertex]
-		}
-		return vertex
+	return parents
+}
+
+func (parents meshParents) root(index uint32) uint32 {
+	for parents[index] != index {
+		parents[index] = parents[parents[index]]
+		index = parents[index]
 	}
+	return index
+}
+
+func (parents meshParents) join(a, b uint32) {
+	parents[parents.root(b)] = parents.root(a)
+}
+
+func (mesh *measurementMesh) filterComponents(ctx context.Context, keepLargest bool) (int, error) {
+	parents := newMeshParents(len(mesh.faces))
+	edges := make(map[uint64]uint32, len(mesh.faces))
 	for i, f := range mesh.faces {
 		if err := meshContext(ctx, i); err != nil {
 			return 0, err
 		}
-		a, b, c := root(f[0]), root(f[1]), root(f[2])
-		parents[b], parents[c] = a, a
+		for j, a := range f {
+			key, _ := orientedEdge(a, f[(j+1)%3])
+			if first, present := edges[key]; present {
+				parents.join(first, uint32(i))
+			} else {
+				edges[key] = uint32(i)
+			}
+		}
 	}
 	areas := make(map[uint32]float64)
 	var largest uint32
@@ -173,7 +192,7 @@ func (mesh *measurementMesh) filterComponents(ctx context.Context, keepLargest b
 		if err := meshContext(ctx, i); err != nil {
 			return 0, err
 		}
-		id := root(f[0])
+		id := parents.root(uint32(i))
 		areas[id] += mesh.twiceArea(f)
 		if areas[id] > areas[largest] {
 			largest = id
@@ -190,7 +209,7 @@ func (mesh *measurementMesh) filterComponents(ctx context.Context, keepLargest b
 		if err := meshContext(ctx, i); err != nil {
 			return 0, err
 		}
-		if root(f[0]) == largest {
+		if parents.root(uint32(i)) == largest {
 			kept = append(kept, f)
 		}
 	}
@@ -198,7 +217,7 @@ func (mesh *measurementMesh) filterComponents(ctx context.Context, keepLargest b
 	return len(areas) - 1, nil
 }
 
-func orientedEdge(a, b uint32) (uint64, int8) {
+func orientedEdge(a, b uint32) (uint64, int32) {
 	if a < b {
 		return uint64(a)<<32 | uint64(b), 1
 	}
@@ -224,8 +243,11 @@ func (mesh *measurementMesh) seal(ctx context.Context, plane *meshPlane) error {
 }
 
 func (mesh *measurementMesh) openEdges(ctx context.Context) (map[uint32]uint32, error) {
-	const paired = 2
-	edges := make(map[uint64]int8, len(mesh.faces))
+	// Each unpaired edge stores the one-based index of its starting face corner,
+	// signed by its direction. A mesh vertex can have several face corners.
+	const paired = math.MaxInt32
+	edges := make(map[uint64]int32, len(mesh.faces))
+	fans := newMeshParents(3 * len(mesh.faces))
 	for i, face := range mesh.faces {
 		if err := meshContext(ctx, i); err != nil {
 			return nil, err
@@ -235,14 +257,33 @@ func (mesh *measurementMesh) openEdges(ctx context.Context) (map[uint32]uint32, 
 		}
 		for j, a := range face {
 			key, direction := orientedEdge(a, face[(j+1)%3])
-			switch edges[key] {
-			case 0:
-				edges[key] = direction
-			case -direction:
-				edges[key] = paired
-			default:
+			corner := uint32(3*i + j)
+			first := edges[key]
+			if first == 0 {
+				edges[key] = direction * int32(corner+1)
+				continue
+			}
+			if first == paired || first*direction > 0 {
 				return nil, fmt.Errorf("mesh has an edge with inconsistent winding or more than two incident triangles")
 			}
+			previous := uint32(-first*direction - 1)
+			// Opposite directions match each edge's start to the other's end.
+			fans.join(corner, nextMeshCorner(previous))
+			fans.join(nextMeshCorner(corner), previous)
+			edges[key] = paired
+		}
+	}
+	vertexFans := make([]uint32, len(mesh.vertices))
+	for i, face := range mesh.faces {
+		if err := meshContext(ctx, i); err != nil {
+			return nil, err
+		}
+		for j, vertex := range face {
+			fan := fans.root(uint32(3*i+j)) + 1
+			if vertexFans[vertex] != 0 && vertexFans[vertex] != fan {
+				return nil, fmt.Errorf("mesh is non-manifold at vertex %d with disconnected incident faces; repair the mesh before measuring", vertex+1)
+			}
+			vertexFans[vertex] = fan
 		}
 	}
 	boundary := make(map[uint32]uint32)
@@ -266,6 +307,11 @@ func (mesh *measurementMesh) openEdges(ctx context.Context) (map[uint32]uint32, 
 		boundary[a] = b
 	}
 	return boundary, ctx.Err()
+}
+
+func nextMeshCorner(corner uint32) uint32 {
+	startOfFace := corner - corner%3
+	return startOfFace + (corner+1)%3
 }
 
 func (mesh *measurementMesh) cutLoop(ctx context.Context, boundary map[uint32]uint32, plane meshPlane) ([]uint32, error) {

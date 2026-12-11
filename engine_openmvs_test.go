@@ -57,7 +57,11 @@ func TestOpenMVSMasksPreserveCameraGroups(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := prepareOpenMVSMasks(context.Background(), warped, photos, names); err != nil {
+	paths, err := openMVSMaskPaths(photos, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeOpenMVSMasks(context.Background(), warped, paths); err != nil {
 		t.Fatal(err)
 	}
 	for _, group := range []string{"front", "rear"} {
@@ -84,7 +88,7 @@ func TestOpenMVSMasksRejectSidecarCollisions(t *testing.T) {
 		{"core.jpg.png", "core.png.png"},
 		{"core.jpg.png", "core.mask.png.png"},
 	} {
-		if err := prepareOpenMVSMasks(context.Background(), root, root, names); err == nil {
+		if _, err := openMVSMaskPaths(root, names); err == nil {
 			t.Fatalf("expected a collision for %v", names)
 		}
 	}

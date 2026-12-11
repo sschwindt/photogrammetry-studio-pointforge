@@ -58,8 +58,12 @@ export function setupMeasurements(onUpdate) {
   const chooseMesh = byId('measurement-artifact');
   const resultBox = byId('measurement-results');
   const errorBox = byId('measurement-error');
+  const cutAxis = byId('measure-cut');
+  const solidVolume = byId('solid-volume');
+  const freeze = form.elements.freezeCorrection;
   let jobs = [];
   let measuring = false;
+  let projectId = '';
   let resultsKey = '';
 
   function addScaleBar(distance = null) {
@@ -113,6 +117,18 @@ export function setupMeasurements(onUpdate) {
   }
 
   function selectJob() {
+    if (chooseJob.value !== projectId) {
+      projectId = chooseJob.value;
+      form.reset();
+      chooseJob.value = projectId;
+      chooseMesh.value = '';
+      chooseMesh.dataset.key = '';
+      byId('scale-rows').replaceChildren();
+      addScaleBar();
+      updateCutFields();
+      updateFreezeCorrection();
+      notice(errorBox);
+    }
     const job = selectedJob();
     renderMeshes(job);
     renderResults(job);
@@ -121,29 +137,21 @@ export function setupMeasurements(onUpdate) {
     submit.title = active ? 'Wait for reconstruction to finish or select an idle project.' : '';
   }
 
-  chooseJob.addEventListener('change', () => {
-    notice(errorBox);
-    chooseMesh.dataset.key = '';
-    byId('measure-mesh').value = '';
-    byId('scale-rows').replaceChildren();
-    addScaleBar();
-    selectJob();
-  });
+  chooseJob.addEventListener('change', selectJob);
 
-  const cutAxis = byId('measure-cut');
-  cutAxis.addEventListener('change', () => {
+  function updateCutFields() {
     byId('cut-fields').hidden = !cutAxis.value;
     byId('cut-coordinate').required = Boolean(cutAxis.value);
     byId('cut-normal').hidden = cutAxis.value !== 'normal';
-  });
+  }
+  cutAxis.addEventListener('change', updateCutFields);
 
-  const solidVolume = byId('solid-volume');
-  const freeze = form.elements.freezeCorrection;
-  freeze.disabled = true;
-  solidVolume.addEventListener('input', () => {
+  function updateFreezeCorrection() {
     freeze.disabled = !(Number(solidVolume.value) > 0);
     if (freeze.disabled) freeze.checked = false;
-  });
+  }
+  updateFreezeCorrection();
+  solidVolume.addEventListener('input', updateFreezeCorrection);
 
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -184,9 +192,11 @@ export function setupMeasurements(onUpdate) {
         const result = await api(`jobs/${encodeURIComponent(job.id)}/measure`, request);
         if (selectedJob()?.id === job.id) renderResults(job, result);
         await onUpdate(job.id);
-      } catch (requestError) { notice(errorBox, requestError.message); }
+      } catch (requestError) {
+        if (selectedJob()?.id === job.id) notice(errorBox, requestError.message);
+      }
       finally { measuring = false; }
-    });
+    })?.finally(selectJob);
   });
 
   function updateJobs(allJobs) {
@@ -223,7 +233,7 @@ export function setupMeasurements(onUpdate) {
     useCut(jobId, axis, offset) {
       chooseProject(jobId);
       cutAxis.value = axis;
-      cutAxis.dispatchEvent(new Event('change'));
+      updateCutFields();
       const input = byId('cut-coordinate');
       input.value = String(offset);
       input.focus();

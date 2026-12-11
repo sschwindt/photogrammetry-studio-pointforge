@@ -26,6 +26,12 @@ type templateODMInput struct {
 	radiometric string
 }
 
+type preparedTemplateODM struct {
+	config   ReconstructionConfig
+	input    templateODMInput
+	snapshot string
+}
+
 const (
 	templateODMImageRoot = "/pointforge-input"
 	templateODMManifest  = "/pointforge-inputs.list"
@@ -73,46 +79,91 @@ with open("/pointforge-inputs.list", "rb") as stream:
 os.execv(sys.executable, [sys.executable, "/code/run.py", *sys.argv[1:]])
 `
 
-func RunTemplateODM(ctx context.Context, cfg ReconstructionConfig, files []templateInputImage, radiometric string, log io.Writer) ([]ReconstructionArtifact, error) {
+func prepareTemplateODM(ctx context.Context, cfg ReconstructionConfig, files []templateInputImage, radiometric string) (preparedTemplateODM, error) {
 	cfg, err := prepareReconstruction(cfg)
 	if err != nil {
-		return nil, err
+		return preparedTemplateODM{}, err
 	}
 	if cfg.Workflow != "aerial" || len(files) < 3 {
-		return nil, errors.New("select at least three eligible aerial photographs")
+		return preparedTemplateODM{}, errors.New("select at least three eligible aerial photographs")
 	}
 	switch radiometric {
 	case "", "none", "camera", "camera+sun":
 	default:
-		return nil, errors.New("select a valid radiometric calibration mode")
+		return preparedTemplateODM{}, errors.New("select a valid radiometric calibration mode")
 	}
 	if err := os.MkdirAll(cfg.ProjectDir, 0755); err != nil {
-		return nil, err
+		return preparedTemplateODM{}, err
 	}
 	if cfg.ProjectDir, err = filepath.EvalSymlinks(cfg.ProjectDir); err != nil {
-		return nil, err
+		return preparedTemplateODM{}, err
 	}
 	if pathWithin(cfg.ImageDir, cfg.ProjectDir) {
-		return nil, errors.New("select a project directory outside the source image directory")
+		return preparedTemplateODM{}, errors.New("select a project directory outside the source image directory")
+	}
+	snapshot, err := templatePhotoSnapshot(ctx, cfg.ImageDir, files)
+	if err != nil {
+		return preparedTemplateODM{}, err
+	}
+	saved, err := checkTemplatePhotoSnapshot(cfg.ProjectDir, snapshot)
+	if err != nil {
+		return preparedTemplateODM{}, err
 	}
 	manifest, err := writeTemplateODMManifest(ctx, cfg.ProjectDir, files)
 	if err != nil {
-		return nil, err
+		return preparedTemplateODM{}, err
 	}
-	if cfg.GeoFile != "" || cfg.GCPFile != "" {
-		cfg, err = remapTemplateODMControls(ctx, cfg, files)
-		if err != nil {
-			return nil, err
+	cfg, err = remapTemplateODMControls(ctx, cfg, files)
+	if err != nil {
+		return preparedTemplateODM{}, err
+	}
+	if !saved {
+		if err := saveTemplatePhotoSnapshot(cfg.ProjectDir, snapshot); err != nil {
+			return preparedTemplateODM{}, err
 		}
 	}
+	return preparedTemplateODM{
+		config: cfg, snapshot: snapshot,
+		input: templateODMInput{manifest: manifest, imageCount: len(files), radiometric: radiometric},
+	}, nil
+}
+
+func (prepared preparedTemplateODM) run(ctx context.Context, files []templateInputImage, log io.Writer) ([]ReconstructionArtifact, error) {
 	if log == nil {
 		log = io.Discard
 	}
+	cfg := prepared.config
 	if cfg.GeoFile != "" || cfg.GCPFile != "" {
 		fmt.Fprintln(log, "Mapped the supplied ODM photo references to the selected inventory.")
 	}
-	input := templateODMInput{manifest: manifest, imageCount: len(files), radiometric: radiometric}
-	return runODMWithInput(ctx, cfg, &input, log)
+	artifacts, err := runODMWithInput(ctx, cfg, &prepared.input, log)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if len(artifacts) > 0 {
+		current, stampErr := templatePhotoSnapshot(ctx, cfg.ImageDir, files)
+		if stampErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("verify source photos after reconstruction: %w", stampErr))
+		}
+		if current != prepared.snapshot {
+			return nil, errors.Join(err, errors.New("source photos changed during reconstruction; create a new template job to use the current files"))
+		}
+	}
+	if cfg.Orthophoto && prepared.input.radiometric != "" {
+		for i, artifact := range artifacts {
+			if filepath.Base(artifact.Path) != "odm_orthophoto.tif" {
+				continue
+			}
+			fmt.Fprintln(log, "Checking spectral bands in the reconstructed orthophoto.")
+			if bandErr := inspectSpectralOrthophoto(ctx, artifact.Path, cfg.ODMImage, log); bandErr != nil {
+				// These may be valid even when the orthophoto is incomplete.
+				artifacts = append(artifacts[:i], artifacts[i+1:]...)
+				return artifacts, errors.Join(err, fmt.Errorf("multispectral orthophoto: %w", bandErr))
+			}
+			break
+		}
+	}
+	return artifacts, err
 }
 
 func writeTemplateODMManifest(ctx context.Context, project string, files []templateInputImage) (string, error) {

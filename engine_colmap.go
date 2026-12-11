@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -123,11 +122,56 @@ func (r colmapRun) stage(stage string, run func() error) error {
 	return os.WriteFile(checkpoint, []byte("complete\n"), 0644)
 }
 
-func (r colmapRun) runOutput(title, command, output, requiredElement string, args ...string) error {
-	if err := r.run(title, command, args...); err != nil {
+func (r colmapRun) plyStage(stage, output, element string, dependent []string, run func() error) error {
+	return r.checkedStage(stage, dependent, []string{output}, func() error {
+		return verifyPLYOutput(r.Context, output, element)
+	}, run)
+}
+
+func (r colmapRun) checkedStage(stage string, dependent, outputs []string, validate, run func() error) error {
+	if err := r.Err(); err != nil {
 		return err
 	}
-	return verifyPLYElement(output, requiredElement)
+	marker := filepath.Join(r.root, "."+stage+".done")
+	if _, err := os.Stat(marker); err == nil {
+		if err := validate(); err == nil {
+			fmt.Fprintf(r.log, "Resuming after %s\n", stage)
+			return nil
+		} else {
+			if r.Err() != nil {
+				return r.Err()
+			}
+			fmt.Fprintf(r.log, "Rebuilding %s checkpoint: %v\n", stage, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// Invalidate dependent stages before removing the producer checkpoint.
+	// A crash or I/O error partway through leaves a safe retry.
+	for _, invalid := range append(append([]string{}, dependent...), stage) {
+		if err := removeEngineFile(filepath.Join(r.root, "."+invalid+".done")); err != nil {
+			return err
+		}
+	}
+	return r.stage(stage, func() error {
+		for _, path := range outputs {
+			if err := removeEngineFile(path); err != nil {
+				return err
+			}
+		}
+		if err := run(); err != nil {
+			return err
+		}
+		return validate()
+	})
+}
+
+func removeEngineFile(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func runCOLMAP(ctx context.Context, cfg ReconstructionConfig, log io.Writer) ([]ReconstructionArtifact, error) {
@@ -196,8 +240,8 @@ func runCOLMAP(ctx context.Context, cfg ReconstructionConfig, log io.Writer) ([]
 	}
 	fmt.Fprintf(log, "Selected %s with %d registered photos from %d separate sparse reconstruction(s).\n", filepath.Base(model), count, models)
 	sparseOutput := filepath.Join(work, "sparse.ply")
-	if err := run.stage("sparse-export", func() error {
-		return run.runOutput("Export sparse point cloud", "model_converter", sparseOutput, "vertex",
+	if err := run.plyStage("sparse-export", sparseOutput, "vertex", nil, func() error {
+		return run.run("Export sparse point cloud", "model_converter",
 			"--input_path", model, "--output_path", sparseOutput, "--output_type", "PLY")
 	}); err != nil {
 		return nil, err
@@ -381,7 +425,18 @@ func (r colmapRun) dense(cfg ReconstructionConfig, size, model string, artifacts
 	}
 	maskWorkspace := filepath.Join(r.root, "dense-masks")
 	if cfg.MaskDir != "" {
-		if err := r.stage("mask-undistortion", func() error {
+		names, err := colmapMaskNames(r.Context, model)
+		if err != nil {
+			return artifacts, err
+		}
+		masks := make([]calibratedMask, 0, len(names))
+		for _, name := range names {
+			masks = append(masks, calibratedMask{
+				name: name, photo: filepath.Join(workspace, "images", strings.TrimSuffix(name, ".png")),
+				path: filepath.Join(maskWorkspace, "images", name),
+			})
+		}
+		if err := r.calibratedMaskStage("verified-mask-undistortion", []string{"fusion", "meshing", "texturing"}, masks, func() error {
 			_, err := r.undistortMasks(model, cfg.MaskDir, maskWorkspace, options)
 			return err
 		}); err != nil {
@@ -397,7 +452,7 @@ func (r colmapRun) dense(cfg ReconstructionConfig, size, model string, artifacts
 		return artifacts, err
 	}
 	fused := filepath.Join(workspace, "fused.ply")
-	if err := r.stage("fusion", func() error {
+	if err := r.plyStage("fusion", fused, "vertex", []string{"meshing", "texturing"}, func() error {
 		args := append(append([]string{}, workspaceArgs...), "--input_type", "geometric", "--output_path", fused)
 		if cfg.MaskDir != "" {
 			args = append(args, "--StereoFusion.mask_path", filepath.Join(maskWorkspace, "images"))
@@ -406,7 +461,7 @@ func (r colmapRun) dense(cfg ReconstructionConfig, size, model string, artifacts
 			args = append(args, "--StereoFusion.num_threads", r.threads)
 		}
 		args = append(args, "--StereoFusion.use_cache", "1")
-		return r.runOutput("Fuse dense point cloud", "stereo_fusion", fused, "vertex", args...)
+		return r.run("Fuse dense point cloud", "stereo_fusion", args...)
 	}); err != nil {
 		return artifacts, err
 	}
@@ -415,14 +470,14 @@ func (r colmapRun) dense(cfg ReconstructionConfig, size, model string, artifacts
 		return artifacts, nil
 	}
 	surface := filepath.Join(workspace, "surface.ply")
-	if err := r.stage("meshing", func() error {
+	if err := r.plyStage("meshing", surface, "face", []string{"texturing"}, func() error {
 		// Density trimming removes faces and can open a surface intended for
 		// volume measurement. The measurement workflow verifies closure.
 		args := []string{"--input_path", fused, "--output_path", surface, "--PoissonMeshing.trim", "0"}
 		if cfg.Threads > 0 {
 			args = append(args, "--PoissonMeshing.num_threads", r.threads)
 		}
-		return r.runOutput("Build Poisson surface mesh", "poisson_mesher", surface, "face", args...)
+		return r.run("Build Poisson surface mesh", "poisson_mesher", args...)
 	}); err != nil {
 		return artifacts, err
 	}
@@ -431,40 +486,20 @@ func (r colmapRun) dense(cfg ReconstructionConfig, size, model string, artifacts
 		return artifacts, nil
 	}
 	textured := filepath.Join(workspace, "textured")
-	if err := r.stage("texturing", func() error {
-		if err := r.run("Texture surface mesh", "mesh_texturer", "--workspace_path", workspace,
-			"--input_path", surface, "--output_path", textured); err != nil {
-			return err
-		}
+	texturedMesh := filepath.Join(textured, "mesh.ply")
+	atlas := filepath.Join(textured, "texture.png")
+	if err := r.checkedStage("texturing", nil, []string{texturedMesh, atlas}, func() error {
 		if file := engineArtifact(textured, "Texture atlas", "texture", "texture.png"); file.Path == "" {
 			return errors.New("COLMAP did not produce the mesh texture atlas")
 		}
-		return verifyPLYElement(filepath.Join(textured, "mesh.ply"), "face")
+		return verifyPLYOutput(r.Context, texturedMesh, "face")
+	}, func() error {
+		return r.run("Texture surface mesh", "mesh_texturer", "--workspace_path", workspace,
+			"--input_path", surface, "--output_path", textured)
 	}); err != nil {
 		return artifacts, err
 	}
 	artifacts = appendEngineArtifact(artifacts, engineArtifact(textured, "Textured surface mesh", "mesh", "mesh.ply"))
 	artifacts = appendEngineArtifact(artifacts, engineArtifact(textured, "Texture atlas", "texture", "texture.png"))
 	return artifacts, nil
-}
-
-func verifyPLYElement(path, element string) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", filepath.Base(path), err)
-	}
-	defer file.Close()
-	scanner := bufio.NewScanner(io.LimitReader(file, 64*1024))
-	if scanner.Scan() && strings.TrimSpace(scanner.Text()) == "ply" {
-		for scanner.Scan() && strings.TrimSpace(scanner.Text()) != "end_header" {
-			fields := strings.Fields(scanner.Text())
-			if len(fields) == 3 && fields[0] == "element" && fields[1] == element {
-				if count, err := strconv.ParseUint(fields[2], 10, 64); err == nil && count > 0 {
-					return nil
-				}
-				break
-			}
-		}
-	}
-	return fmt.Errorf("%s contains no %s data; review the processing log", filepath.Base(path), element)
 }

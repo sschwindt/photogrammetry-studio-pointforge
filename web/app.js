@@ -433,6 +433,10 @@ async function checkEngines(useSelectedSettings = false) {
     const status = await api('status', useSelectedSettings
       ? {...reconstruction.engineOptions(), ...workflowTemplates.engineOptions()}
       : undefined);
+    const warnings = status.registryWarnings ?? [];
+    const warningList = byId('registry-warnings');
+    warningList.replaceChildren(...warnings.map(warning => detailRow('Project registry warning', warning, 'job-list-row', 'alert')));
+    warningList.hidden = warnings.length === 0;
     const entries = [['OpenDroneMap', status.engines?.odm], ['COLMAP', status.engines?.colmap], ['OpenMVS', status.engines?.openmvs]];
     const checks = [...entries, ['PDAL export', status.engines?.pdal]];
     target.replaceChildren(...checks.filter(([, description]) => description).map(([name, description]) => {

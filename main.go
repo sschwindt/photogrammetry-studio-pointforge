@@ -25,7 +25,7 @@ var frontend embed.FS
 
 const defaultODMImage = "opendronemap/odm:latest"
 
-var version = "0.4.0"
+var version = "0.4.1"
 
 func main() {
 	configDir, err := os.UserConfigDir()
@@ -59,6 +59,10 @@ func runApp(workspace string, port int, noBrowser bool) error {
 	if err := os.MkdirAll(workspace, 0700); err != nil {
 		return fmt.Errorf("create app workspace: %w", err)
 	}
+	workspace, err = filepath.EvalSymlinks(workspace)
+	if err != nil {
+		return fmt.Errorf("resolve app workspace: %w", err)
+	}
 	lock, err := os.OpenFile(filepath.Join(workspace, ".pointforge.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return fmt.Errorf("open workspace lock: %w", err)
@@ -68,12 +72,15 @@ func runApp(workspace string, port int, noBrowser bool) error {
 	if err != nil {
 		return fmt.Errorf("lock workspace: %w", err)
 	}
-	instancePath := filepath.Join(workspace, ".pointforge-instance.json")
+	if !owned && noBrowser {
+		return errors.New("another Pointforge instance has this workspace open")
+	}
+	instancePath, handoffPath, err := desktopSessionPaths(workspace)
+	if err != nil {
+		return fmt.Errorf("set up private desktop session: %w", err)
+	}
 	if !owned {
-		if noBrowser {
-			return errors.New("another Pointforge instance has this workspace open")
-		}
-		return reopenDesktopInstance(instancePath)
+		return reopenDesktopInstance(instancePath, handoffPath)
 	}
 
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
@@ -90,24 +97,24 @@ func runApp(workspace string, port int, noBrowser bool) error {
 		return err
 	}
 	host := listener.Addr().String()
-	id, err := randomID()
+	instance, err := newDesktopInstance(host)
 	if err != nil {
 		return err
 	}
-	instance := desktopInstance{Host: host, ID: id}
+	if err := instance.writeBrowserHandoff(handoffPath); err != nil {
+		return fmt.Errorf("save private browser launch file: %w", err)
+	}
+	defer os.Remove(handoffPath)
 	if err := writeJSONFile(instancePath, instance); err != nil {
 		return fmt.Errorf("save desktop instance: %w", err)
 	}
 	defer os.Remove(instancePath)
 	staticUI := http.NewServeMux()
 	staticUI.Handle("/", http.FileServer(http.FS(ui)))
-	staticUI.HandleFunc("GET "+desktopIdentityPath, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprint(w, instance.ID)
-	})
+	staticUI.HandleFunc("GET "+desktopIdentityPath, instance.serveIdentity)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	server := &http.Server{
-		Handler:           app.routes(host, staticUI, stop),
+		Handler:           app.routes(host, instance.Token, staticUI, stop),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       45 * time.Second,
@@ -134,11 +141,13 @@ func runApp(workspace string, port int, noBrowser bool) error {
 		}
 	}()
 
-	url := "http://" + host + "/"
-	fmt.Printf("Pointforge is running at %s\nKeep Pointforge running while jobs run. Press Ctrl+C to exit from this terminal.\n", url)
-	if !noBrowser {
-		if err := openTarget(url); err != nil {
-			log.Printf("Open %s in your browser: %v", url, err)
+	fmt.Printf("Pointforge is running at http://%s/\nKeep Pointforge running while jobs run. Press Ctrl+C to exit from this terminal.\n", host)
+	if noBrowser {
+		fmt.Printf("Pointforge launch URL: %s\n", instance.launchURL())
+	} else {
+		fmt.Printf("Pointforge browser launch file: %s\n", handoffPath)
+		if err := openTarget(handoffPath); err != nil {
+			log.Printf("Open the Pointforge browser launch file in your browser: %v", err)
 		}
 	}
 	err = server.Serve(listener)

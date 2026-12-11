@@ -134,3 +134,75 @@ func TestMeasureObliqueCutAndInvalidMeshes(t *testing.T) {
 		t.Errorf("expected cancellation, got %v", err)
 	}
 }
+
+func TestMeasureSeparatesShellsWithSharedVertex(t *testing.T) {
+	const touchingTetrahedra = `ply
+format ascii 1.0
+element vertex 7
+property float x
+property float y
+property float z
+element face 8
+property list uchar int vertex_indices
+end_header
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+-0.5 0 0
+0 -0.5 0
+0 0 -0.5
+3 0 2 1
+3 0 1 3
+3 0 3 2
+3 1 2 3
+3 0 5 4
+3 0 4 6
+3 0 6 5
+3 4 5 6
+`
+	ctx := context.Background()
+	req := MeasurementRequest{
+		MeshPath:  writeMeasurementFixture(t, touchingTetrahedra),
+		ScaleBars: []ScaleBar{{1, 10}},
+	}
+	_, err := MeasureMesh(ctx, req)
+	if err == nil || !strings.Contains(err.Error(), "2 disconnected components") {
+		t.Fatalf("expected two edge-connected components, got %v", err)
+	}
+	req.KeepLargestComponent = true
+	result, err := MeasureMesh(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RemovedComponents != 1 || result.Triangles != 4 {
+		t.Fatalf("expected one retained tetrahedron, got %+v", result)
+	}
+	assertMeasurementNumber(t, result.VolumeCM3, 1.0/6)
+}
+
+func TestMeasureRejectsPinchedVertexWithinOneShell(t *testing.T) {
+	// The two caps meet at vertex 0. Their triangle fans share no edge at
+	// that vertex, even though the sides connect the caps into one component.
+	mesh := measurementMesh{
+		vertices: []meshPoint{
+			{0, 0, 0},
+			{1, 0, -1}, {0, 1, -1}, {-1, -1, -1},
+			{1, 0, 1}, {0, 1, 1}, {-1, -1, 1},
+		},
+		faces: []meshTriangle{
+			{0, 2, 1}, {0, 3, 2}, {0, 1, 3},
+			{0, 4, 5}, {0, 5, 6}, {0, 6, 4},
+			{1, 2, 5}, {1, 5, 4}, {2, 3, 6}, {2, 6, 5}, {3, 1, 4}, {3, 4, 6},
+		},
+	}
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "pinched.ply")
+	if err := mesh.writeCalibrated(ctx, path, 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := MeasureMesh(ctx, MeasurementRequest{MeshPath: path, ScaleBars: []ScaleBar{{1, 10}}})
+	if err == nil || !strings.Contains(err.Error(), "non-manifold at vertex 1") {
+		t.Fatalf("expected non-manifold vertex error, got %v", err)
+	}
+}

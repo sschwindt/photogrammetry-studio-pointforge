@@ -67,6 +67,8 @@
         </div>
       </header>
 
+      <p class="notice notice-error" id="launch-auth-notice" role="status" hidden>Open or relaunch Pointforge to authorize this tab, or use the private launch link from its terminal.</p>
+
       <div class="page" id="view-reconstruct">
         <header class="page-title">
           <h1>Reconstruction</h1>
@@ -187,6 +189,7 @@
         <header class="page-title"><h1>Jobs</h1><p>Review processing runs and open their results.</p></header>
         <section class="panel">
           <header class="panel-header"><h2>Project jobs</h2><button id="refresh-jobs" type="button" class="button button-small">Refresh</button></header>
+          <div class="job-list" id="registry-warnings" role="status" hidden></div>
           <div class="job-list" id="job-list" aria-live="polite"></div>
         </section>
       </div>

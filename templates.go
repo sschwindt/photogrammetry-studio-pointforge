@@ -189,29 +189,20 @@ func inspectWorkflowPhotos(ctx context.Context, kind, directory string) (workflo
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	var spectralLabels []string
 	for _, key := range keys {
-		group := spectral[key]
-		if group.ambiguous || len(group.bands) != len(multispectralBands) {
+		if err := ctx.Err(); err != nil {
+			return workflowInventory{}, err
+		}
+		paths, labels, err := spectralCaptureFiles(root, spectral[key], spectralLabels)
+		if err != nil {
 			result.SkippedCount++
 			if len(result.Warnings) < 8 {
-				message := "duplicate band files"
-				if !group.ambiguous {
-					var missing []string
-					for _, band := range multispectralBands {
-						if group.bands[band] == "" {
-							missing = append(missing, band)
-						}
-					}
-					message = "missing " + strings.Join(missing, ", ")
-				}
-				result.Warnings = append(result.Warnings, filepath.ToSlash(key)+" skipped: "+message)
+				result.Warnings = append(result.Warnings, filepath.ToSlash(key)+" skipped: "+err.Error())
 			}
 			continue
 		}
-		paths := make([]string, 0, len(multispectralBands))
-		for _, band := range multispectralBands {
-			paths = append(paths, group.bands[band])
-		}
+		spectralLabels = labels
 		captures = append(captures, paths)
 	}
 	result.CaptureCount = len(captures)
@@ -237,6 +228,46 @@ func inspectWorkflowPhotos(ctx context.Context, kind, directory string) (workflo
 		result.CaptureStamp = earliest.Format(captureStampLayout)
 	}
 	return result, nil
+}
+
+func spectralCaptureFiles(root string, capture *spectralCapture, expectedLabels []string) ([]string, []string, error) {
+	if capture.ambiguous {
+		return nil, nil, errors.New("duplicate band files")
+	}
+	var missing []string
+	for _, band := range multispectralBands {
+		if capture.bands[band] == "" {
+			missing = append(missing, band)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, nil, fmt.Errorf("missing %s", strings.Join(missing, ", "))
+	}
+	paths := make([]string, 0, len(multispectralBands))
+	labels := make([]string, 0, len(multispectralBands))
+	for i, band := range multispectralBands {
+		relative := capture.bands[band]
+		file, err := os.Open(filepath.Join(root, relative))
+		if err != nil {
+			return nil, nil, fmt.Errorf("open %s: %w", filepath.Base(relative), err)
+		}
+		label, err := readSpectralPhoto(file)
+		file.Close()
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", filepath.Base(relative), err)
+		}
+		if canonicalSpectralBand(label) != band {
+			return nil, nil, fmt.Errorf("%s has XMP band %q, expected %s", filepath.Base(relative), label, band)
+		}
+		// ODM groups bands by their original names, including case. Mixing
+		// aliases across captures would invent extra, incomplete bands in ODM.
+		if len(expectedLabels) > 0 && label != expectedLabels[i] {
+			return nil, nil, fmt.Errorf("%s uses XMP band name %q; the other captures use %q", filepath.Base(relative), label, expectedLabels[i])
+		}
+		paths = append(paths, relative)
+		labels = append(labels, label)
+	}
+	return paths, labels, nil
 }
 
 func assignWorkflowImageNames(captures [][]string, kind string) ([]templateInputImage, int) {
@@ -344,13 +375,19 @@ func runTemplateWorkflow(ctx context.Context, j job, log io.Writer) ([]Reconstru
 		if err != nil {
 			return artifacts, err
 		}
-		fmt.Fprintf(log, "Selected %d images in %d captures. Skipped %d incomplete or ambiguous captures and ignored %d other files.\n",
+		fmt.Fprintf(log, "Selected %d images in %d captures. Skipped %d invalid captures and ignored %d other files.\n",
 			inventory.PhotoCount, inventory.CaptureCount, inventory.SkippedCount, inventory.IgnoredFiles)
 		for _, warning := range inventory.Warnings {
 			fmt.Fprintln(log, warning)
 		}
 		if inventory.CaptureCount < 3 {
 			return artifacts, errors.New("select a folder with at least three eligible captures")
+		}
+		cfg := j.Config.ReconstructionConfig
+		cfg.ProjectDir = j.Directory
+		prepared, err := prepareTemplateODM(ctx, cfg, inventory.images, options.RadiometricCalibration)
+		if err != nil {
+			return artifacts, err
 		}
 		if stamp == "" {
 			stamp = inventory.CaptureStamp
@@ -367,9 +404,7 @@ func runTemplateWorkflow(ctx context.Context, j job, log io.Writer) ([]Reconstru
 			{Name: "Workflow image inventory", Path: inventoryPath, Kind: "report"},
 			{Name: "Source and reconstruction filenames", Path: mapPath, Kind: "report"},
 		}
-		cfg := j.Config.ReconstructionConfig
-		cfg.ProjectDir = j.Directory
-		results, err := RunTemplateODM(ctx, cfg, inventory.images, options.RadiometricCalibration, log)
+		results, err := prepared.run(ctx, inventory.images, log)
 		artifacts = append(artifacts, results...)
 		if err != nil {
 			return artifacts, err

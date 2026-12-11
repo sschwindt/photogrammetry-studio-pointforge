@@ -46,18 +46,20 @@ type job struct {
 }
 
 type application struct {
-	workspace string
-	mu        sync.Mutex
-	jobs      map[string]job
-	wake      chan struct{}
-	active    string
-	cancel    context.CancelFunc
-	stopping  bool
-	probeMu   sync.Mutex
-	probedAt  time.Time
-	engines   map[string]string
-	picker    chan struct{}
-	measure   chan struct{}
+	workspace        string
+	mu               sync.Mutex
+	jobs             map[string]job
+	wake             chan struct{}
+	active           string
+	cancel           context.CancelFunc
+	stopping         bool
+	probeMu          sync.Mutex
+	probedAt         time.Time
+	engines          map[string]string
+	picker           chan struct{}
+	measure          chan struct{}
+	artifactReaders  map[string]int
+	registryWarnings []string
 }
 
 func newApp(workspace string) (*application, error) {
@@ -76,6 +78,7 @@ func newApp(workspace string) (*application, error) {
 	app := &application{
 		workspace: workspace, jobs: make(map[string]job), wake: make(chan struct{}, 1),
 		picker: make(chan struct{}, 1), measure: make(chan struct{}, 1),
+		artifactReaders: make(map[string]int),
 	}
 	for _, entry := range dirents {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
@@ -84,22 +87,34 @@ func newApp(workspace string) (*application, error) {
 		path := filepath.Join(index, entry.Name())
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return nil, err
+			app.registryWarnings = append(app.registryWarnings, fmt.Sprintf("Could not read %s: %v", path, err))
+			continue
 		}
 		var saved job
 		if err := json.Unmarshal(raw, &saved); err != nil {
-			return nil, fmt.Errorf("read saved project %s: %w", path, err)
+			app.registryWarnings = append(app.registryWarnings, fmt.Sprintf("Could not decode %s: %v", path, err))
+			continue
 		}
 		if saved.ID+".json" != entry.Name() || !filepath.IsAbs(saved.Directory) {
-			return nil, fmt.Errorf("invalid project record %s", path)
+			app.registryWarnings = append(app.registryWarnings, "Invalid project record "+path)
+			continue
+		}
+		restore := false
+		if saved.Status == "queued" || saved.Status == "running" || saved.Status == "canceling" {
+			previous := len(saved.Artifacts)
+			saved.Artifacts = measurementArtifacts(saved)
+			restore = len(saved.Artifacts) != previous
 		}
 		if saved.Status == "running" || saved.Status == "canceling" {
 			now := time.Now()
 			saved.Status = "interrupted"
 			saved.Error = "Pointforge closed during processing. Resume the job to use available checkpoints."
 			saved.FinishedAt = &now
+			restore = true
+		}
+		if restore {
 			if err := app.persist(saved); err != nil {
-				return nil, err
+				app.registryWarnings = append(app.registryWarnings, fmt.Sprintf("Could not save recovered project %s: %v", path, err))
 			}
 		}
 		app.jobs[saved.ID] = saved
@@ -416,6 +431,40 @@ func trustedArtifact(directory, path string) (string, error) {
 	return resolved, nil
 }
 
+// acquirePublishedArtifacts coordinates reads of project files with in-place engine reruns.
+func (a *application) acquirePublishedArtifacts(id string) (job, func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	j := a.jobs[id]
+	switch j.Status {
+	case "queued", "running", "canceling":
+		return job{}, nil, errors.New("project files are available after processing stops")
+	}
+	if a.stopping {
+		return job{}, nil, errors.New("Pointforge is shutting down")
+	}
+	a.artifactReaders[id]++
+	return j, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.artifactReaders[id]--
+		if a.artifactReaders[id] == 0 {
+			delete(a.artifactReaders, id)
+		}
+	}, nil
+}
+
+func measurementArtifacts(j job) []jobArtifact {
+	measurements := filepath.Join(j.Directory, "measurements")
+	artifacts := make([]jobArtifact, 0)
+	for _, artifact := range j.Artifacts {
+		if pathWithin(measurements, artifact.Path) {
+			artifacts = append(artifacts, artifact)
+		}
+	}
+	return artifacts
+}
+
 func (a *application) finish(id string, artifacts []jobArtifact, runErr error, stopping bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -424,17 +473,18 @@ func (a *application) finish(id string, artifacts []jobArtifact, runErr error, s
 	j := a.jobs[id]
 	now := time.Now()
 	j.FinishedAt = &now
-	j.Artifacts = mergeArtifacts(j.Artifacts, artifacts)
 	switch {
 	case j.Status == "canceling":
-		j.Status = "canceled"
+		j.Status, j.Error = "canceled", ""
 	case stopping && runErr != nil:
 		j.Status = "interrupted"
 		j.Error = "Pointforge closed during processing."
 	case runErr != nil:
 		j.Status, j.Error = "failed", runErr.Error()
+		j.Artifacts = mergeArtifacts(j.Artifacts, artifacts)
 	default:
 		j.Status = "succeeded"
+		j.Artifacts = mergeArtifacts(j.Artifacts, artifacts)
 	}
 	if err := a.persist(j); err != nil {
 		log.Printf("save job %s: %v", id, err)
@@ -472,6 +522,13 @@ func (a *application) cancelJob(id string) (job, error) {
 		j.Status, j.FinishedAt = "canceled", &now
 	case "running":
 		j.Status = "canceling"
+		a.cancel()
+		if err := a.persist(j); err != nil {
+			log.Printf("save cancellation for job %s: %v", id, err)
+			j.Error = "Cancellation requested. Could not save the latest project state: " + err.Error()
+		}
+		a.jobs[id] = j
+		return j, nil
 	case "canceling":
 		return j, nil
 	default:
@@ -481,9 +538,6 @@ func (a *application) cancelJob(id string) (job, error) {
 		return job{}, err
 	}
 	a.jobs[id] = j
-	if id == a.active {
-		a.cancel()
-	}
 	return j, nil
 }
 
@@ -509,7 +563,11 @@ func (a *application) resume(id, rerunFrom string) (job, error) {
 	if rerunFrom != "" && !slices.Contains(odmRerunStages, rerunFrom) {
 		return job{}, errors.New("select a valid OpenDroneMap restart stage")
 	}
+	if a.artifactReaders[id] > 0 {
+		return job{}, errors.New("let the project file download, preview or measurement finish before resuming")
+	}
 	j.Config.RerunFrom = rerunFrom
+	j.Artifacts = measurementArtifacts(j)
 	j.Status, j.Error, j.FinishedAt, j.StartedAt = "queued", "", nil, nil
 	if err := a.persist(j); err != nil {
 		return job{}, err
@@ -530,6 +588,9 @@ func (a *application) stopWhenIdle() error {
 		case "queued", "running", "canceling":
 			return errors.New("let all reconstruction jobs finish or cancel them before quitting")
 		}
+	}
+	if len(a.artifactReaders) != 0 {
+		return errors.New("let the project file operation finish before quitting")
 	}
 	select {
 	case a.measure <- struct{}{}:
