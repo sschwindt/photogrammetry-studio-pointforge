@@ -2,6 +2,8 @@
 
 Pointforge is a local photogrammetry workstation for georeferenced drone surveys and close-range specimens, including sediment freeze-cores. Its Go executable serves an embedded browser interface and supervises OpenDroneMap, COLMAP, and OpenMVS processes. The application and its interface run without a host Python installation. The proprietary Metashape installer and APIs served as workflow references.
 
+<!-- pointforge-installation -->
+
 ## Run on Debian and Ubuntu
 
 Use the `.deb` package for your architecture. `amd64` means 64-bit Intel or AMD and `arm64` means 64-bit ARM. Run `dpkg --print-architecture` to check.
@@ -43,9 +45,13 @@ cmake --build build --parallel
 
 ## Run on Windows
 
-1. Double-click `bin/Pointforge.exe`. Pointforge opens an authorized tab in your default browser.
+1. Double-click the downloaded `Pointforge.exe`. Pointforge opens an authorized tab in your default browser.
 2. Set up the engine for your workflow. For **Aerial survey**, install Docker with Linux containers, start its daemon, and make `docker` available on PATH. The first job pulls the OpenDroneMap image if needed. For **Object and lab**, extract the [official COLMAP Windows release](https://github.com/colmap/colmap/releases) and select its directory or `colmap.exe`. Select **OpenMVS (CPU)** with the [OpenMVS Windows archive](https://github.com/cdcseacave/openMVS/releases/tag/v2.4.0), or use **COLMAP (GPU)** with compatible hardware and COLMAP binaries.
 3. Keep the Pointforge terminal window open while jobs run. To reopen the interface after closing its tab, launch Pointforge again. To run on a different port or keep the project registry on your working drive, launch `Pointforge.exe -port 8785 -workspace D:\Pointforge` from PowerShell.
+
+### Engine compatibility for Pointforge 0.4.1
+
+The Windows package completed a synthetic freeze-core workflow with COLMAP 4.1.0 CPU and OpenMVS 2.4.0 CPU, including dense reconstruction, meshing, texturing, and measurement. COLMAP 3.13.0 rejects the image-size option that Pointforge supplies. The COLMAP 4.2.1 Windows four-thread matcher aborted in testing, and a separate one-thread matcher run completed. The macOS package and full freeze-core workflow on a Mac still need native verification.
 
 ## Build from source
 
@@ -60,7 +66,7 @@ On Linux or macOS, build a local executable with `go build -trimpath -o bin/poin
 
 ## Workflow Templates
 
-Open **Workflow Templates** in the sidebar and choose the RGB survey or DJI Mavic 3M multispectral template. Each wizard combines the corresponding import and export scripts in `metashape_scripts/`. It checks the input inventory, explains the script settings, and shows the planned outputs before queuing the workflow.
+Open **Workflow Templates** in the sidebar and choose the RGB survey or DJI Mavic 3M multispectral template. Each wizard follows the corresponding import and export workflows used as references for Pointforge. It checks the input inventory, explains the settings, and shows the planned outputs before queuing the workflow.
 
 | Template | Supply | Receive |
 |---|---|---|
@@ -72,7 +78,7 @@ Both templates accept an existing LAS or LAZ if alignment and dense reconstructi
 ### Input and calibration checks
 
 - The RGB template collects JPEGs recursively and excludes TIFFs. The multispectral template requires four original single-band TIFFs with matching embedded XMP names for Green, Red, Red Edge and NIR. Each band needs consistent spelling and capitalization across the capture set. The wizard reports why it skipped incomplete captures, duplicate bands, or incompatible metadata. When requested, the orthophoto must contain all four named spectral bands. A TIFF alpha band can mark covered pixels.
-- Pointforge stages selected photos in Docker through read-only links and writes a CSV mapping source paths to reconstruction names. If a camera positions or ground control file refers to a duplicated basename, supply the matching relative path. Keep the source files in place while processing or retrying. Retries check each photo's file identity and timestamps and use bounded byte sampling where those identifiers are unavailable. Create a new job after changing source photos or when resuming an older photo job whose ODM cache predates those checks.
+- Pointforge stages selected photos in Docker through read-only links and writes a CSV mapping source paths to reconstruction names. If a camera positions or ground control file refers to a duplicated basename, supply the matching relative path. Keep the source files in place while processing or retrying. Retries check each photo's file identity and timestamps and hash the full photo when the filesystem cannot supply a stable file identity or change timestamp. Create a new job after changing source photos or when resuming an older photo job whose ODM cache predates those checks.
 - Use original images with embedded camera metadata. Supply a camera positions file or ground control if EXIF positions are missing or need correction. Check the survey CRS, RTK accuracy, and camera and antenna settings before using georeferenced output. The template retains native ODM intermediates and uses high alignment and dense quality. Its matching and filtering settings follow ODM's algorithms and presets.
 - For multispectral photos, the wizard defaults to camera and sun-sensor calibration. Use original irradiance metadata, GPS, and capture times for that correction. ODM may fall back to camera-only calibration when sun-sensor data are missing. For a required reflectance panel or panel CSV, calibrate upstream using the panel workflow. Use the orthophoto for raster band reflectance. The TXT preserves only the attributes present in its source cloud. [OpenDroneMap radiometric calibration](https://docs.opendronemap.org/arguments/radiometric-calibration/)
 
@@ -97,7 +103,7 @@ The aerial workflow follows the alignment, dense reconstruction, and elevation p
 3. Run **Object and lab**. Choose exhaustive matching for smaller multi-position capture sets. Choose sequential matching when filename order follows a continuous capture sequence. Camera grouping by folder assumes shared camera intrinsics within each folder. The sparse PLY shows alignment. Choose **OpenMVS (CPU)** or **COLMAP (GPU)** for the dense cloud and surface mesh. If OpenMVS writes texture images alongside its GLB, keep the listed images in the same folder as the GLB and preserve their filenames. COLMAP texturing requires a build that includes `mesh_texturer`.
 4. Inspect the surface and locate the sediment cut marker. Use the PLY preview to estimate marker distances and transfer a picked cut coordinate, or enter measurements in raw model units from a mesh editor. Enter three different reference lengths in millimetres. Pointforge fits a single scale from the scale bars and reports residuals against a configurable tolerance, initially 3 mm. Review residuals before using the volume.
 5. In **Measurements**, pick the reconstructed PLY or a cleaned triangle PLY from a mesh editor. Select the side of a cut plane to keep and optionally retain the largest component to remove disconnected fragments. The app closes an eligible single planar cut boundary and checks that the result is watertight before measuring area and volume. For attached scale bars, arbitrary trimming, or non-planar holes, edit the original mesh in a mesh editor and import the cleaned PLY. The original model is preserved. The calibrated PLY stores coordinates in millimetres.
-6. To calculate porosity, enter the independently measured pure solid volume. The mesh supplies the enclosed volume. If the measured envelope includes a known lance volume, enter it to subtract it from the bulk volume. The uncorrected porosity is `100 × (1 − solid volume / bulk volume)`. The optional thawed-volume correction follows equation 1 in [Negreiros et al. (2023)](https://doi.org/10.1002/rra.4145) and is appropriate when that study's frozen-core assumptions apply. The laboratory spreadsheet referenced in the supplied notes was unavailable. Pointforge writes the measurement and scale residuals to JSON, plus a CSV summary for the worksheet.
+6. To calculate porosity, enter the independently measured pure solid volume. The mesh supplies the enclosed volume. If the measured envelope includes a known lance volume, enter it to subtract it from the bulk volume. The uncorrected porosity is `100 × (1 − solid volume / bulk volume)`. The optional freeze-core correction subtracts 9.17% of the difference between the bulk and solid volumes from the bulk volume before calculating porosity. Use it when that model's frozen-core assumptions apply. Pointforge writes the measurement and scale residuals to JSON, plus a CSV summary for the worksheet. [Seitz (2020), equation 3.1](https://d-nb.info/1226156045/34#page=73) · [Negreiros et al. (2023)](https://doi.org/10.1002/rra.4145)
 
 ## Jobs and data
 
@@ -109,3 +115,7 @@ The aerial workflow follows the alignment, dense reconstruction, and elevation p
 - Pointforge listens on loopback. On a headless machine, run `pointforge -port 8784 -no-browser` and open the full private launch URL printed in the terminal. To connect from another computer, forward the same port with `ssh -L 8784:127.0.0.1:8784 user@host` and keep the fragment on the printed URL. Enter paths as seen by the machine running Pointforge. API clients supply the launch token as `Authorization: Bearer <token>` on every API request and send `X-Pointforge: 1` on POST requests. Keep the launch URL and token private.
 - The sample viewer limits the number of PLY points sent to the browser. Use desktop geospatial and mesh tools for full-resolution inspection and precise edits. The core measurement parser accepts triangle PLY up to four million vertices and eight million faces and verifies closure and edge consistency.
 - Pointforge is MIT licensed. OpenDroneMap, COLMAP, OpenMVS and Docker are obtained separately and have their own licensing terms. [OpenDroneMap commands](https://docs.opendronemap.org/arguments/) · [COLMAP commands](https://colmap.github.io/cli.html) · [OpenMVS commands](https://github.com/cdcseacave/openMVS/wiki/usage)
+
+## Documentation
+
+In the source checkout, see the [documentation index](docs/index.md) and the [guide to publishing on Read the Docs Community](docs/publishing.md).
